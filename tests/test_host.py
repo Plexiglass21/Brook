@@ -69,6 +69,57 @@ class HostTests(unittest.TestCase):
         self.assertFalse(host.valid_url('http://localhost:4000/foo'))
         self.assertFalse(host.valid_url('http://192.168.1.2/test'))
 
+    def test_refusal_is_retried_once_as_browser(self):
+        outcomes = [(1, 'ERROR: unable to download: HTTP Error 403: Forbidden', ''), (1, 'ERROR: HTTP Error 403: Forbidden', '')]
+        for available, expected in ((True, 2), (False, 1)):
+            commands, replies = [], []
+            def fake(cmd):
+                commands.append(cmd)
+                return outcomes[len(commands) - 1]
+            with tempfile.TemporaryDirectory() as d, \
+                 patch.object(host, 'OUT_DIR', Path(d)), \
+                 patch.object(host, 'send', side_effect=replies.append), \
+                 patch.object(host, 'can_impersonate', return_value=available), \
+                 patch.object(host, 'ffmpeg_tools', return_value=('ffmpeg','ffprobe')), \
+                 patch.object(host, 'follow_download', side_effect=fake):
+                host.handle_download({'url':'https://example.com/a.mp4','fileName':'Test','askWhere':False})
+            self.assertEqual(len(commands), expected)
+            self.assertNotIn('--impersonate', commands[0])
+            self.assertFalse(replies[-1]['ok'])
+            if available:
+                self.assertLess(commands[1].index('--impersonate'), commands[1].index('--'))
+            else:
+                self.assertIn('curl-cffi', replies[-1]['message'])
+
+    def test_probe_lists_every_video(self):
+        page = 'https://example.com/page'
+        data = {'_type':'playlist','title':'Pagina','entries':[
+            {'title':'Uno','webpage_url':page,'formats':[{'url':'https://cdn.example.com/1.mp4','protocol':'https'}]},
+            {'title':'Due','webpage_url':page + '#2','formats':[{'url':'https://cdn.example.com/x','manifest_url':'https://cdn.example.com/2','protocol':'m3u8_native'}]},
+            {'title':'Tre','webpage_url':'https://player.example.org/3','formats':[]},
+            {'title':'Protetto','webpage_url':page,'formats':[{'url':'https://cdn.example.com/4','has_drm':True}]},
+            {'title':'Locale','webpage_url':page,'formats':[{'url':'http://192.168.1.1/5.mp4'}]}]}
+        done = host.subprocess.CompletedProcess([], 0, host.json.dumps(data), '')
+        replies = []
+        with patch.object(host, 'send', side_effect=replies.append), patch.object(host, 'run_ytdlp', return_value=done):
+            host.handle_probe({'url': page})
+        self.assertEqual([(x['url'], x['kind']) for x in replies[0]['items']],
+                         [('https://cdn.example.com/1.mp4','video'), ('https://cdn.example.com/2','hls'), ('https://player.example.org/3','page')])
+
+    def test_probe_falls_back_to_frames(self):
+        replies, asked = [], []
+        def fake(url, referer, timeout):
+            asked.append((url, referer))
+            return ([{'url':url}], '') if 'player' in url else ([], 'niente')
+        with patch.object(host, 'send', side_effect=replies.append), patch.object(host, 'probe_page', side_effect=fake):
+            host.handle_probe({'url':'https://example.com/', 'frames':['http://127.0.0.1/x', 'https://player.example.org/1']})
+        self.assertEqual(asked, [('https://example.com/', None), ('https://player.example.org/1', 'https://example.com/')])
+        self.assertTrue(replies[0]['ok'])
+
+    def test_failure_messages(self):
+        self.assertIn('DRM', host.explain_failure('WARNING: x\nERROR: This video is DRM protected'))
+        self.assertIn('accesso', host.explain_failure('ERROR: Sign in to confirm\nWARNING: later'))
+
     def test_unique_stem(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)

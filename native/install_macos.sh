@@ -28,4 +28,5 @@ with open(sys.argv[1], 'w', encoding='utf-8') as f:
                'allowed_origins':[f'chrome-extension://{sys.argv[3]}/']}, f)
 PY
 echo "Host installato in $manifest"
-echo 'Assicurati che yt-dlp e ffmpeg siano installati per Python 3.'
+echo 'Assicurati che yt-dlp e ffmpeg siano installati per Python 3: python3 -m pip install -U "yt-dlp[default,curl-cffi]"'
+echo 'Per YouTube serve anche Deno: brew install deno'

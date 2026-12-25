@@ -2,13 +2,14 @@
   "manifest_version": 3,
   "name": "Brook",
   "short_name": "Brook",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minimum_chrome_version": "116",
   "description": "Trova, guarda in anteprima e salva video non protetti, con streaming HLS/DASH e download locale.",
   "permissions": [
     "tabs",
     "storage",
     "webRequest",
+    "webNavigation",
     "downloads",
     "nativeMessaging"
   ],
@@ -28,6 +29,18 @@
     }
   },
   "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "hook.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
     {
       "matches": [
         "http://*/*",

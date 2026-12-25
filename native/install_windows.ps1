@@ -22,6 +22,7 @@ Set-Item -Path $regPath -Value $manifestPath
 Write-Host "Motore locale registrato per l'estensione: $ExtensionId" -ForegroundColor Green
 Write-Host "Manifest: $manifestPath"
 Write-Host 'Verifica yt-dlp: py -3 -m yt_dlp --version'
-Write-Host 'Per installare yt-dlp: py -3 -m pip install -U yt-dlp'
+Write-Host 'Per installare yt-dlp: py -3 -m pip install -U "yt-dlp[default,curl-cffi]"'
+Write-Host 'Per YouTube serve anche Deno: winget install DenoLand.Deno'
 Write-Host 'FFmpeg deve essere installato e presente nel PATH per unire audio/video.'
 Write-Host 'Chiudi e riapri Chrome, poi premi Analizza questa pagina.'

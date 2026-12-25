@@ -1,5 +1,5 @@
 'use strict';
-// Brook v1.1 — minimal presentation, conservative media grouping, local preview.
+// Brook v1.2 — minimal presentation, conservative media grouping, local preview.
 const $ = id => document.getElementById(id);
 const element = (tag, className='', text='') => {
   const node = document.createElement(tag);
@@ -13,9 +13,11 @@ const ICON = {
   film:'<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m10 9 5 3-5 3z"/>'
 };
 function svg(name){const ns='http://www.w3.org/2000/svg';const el=document.createElementNS(ns,'svg');el.setAttribute('viewBox','0 0 24 24');el.setAttribute('aria-hidden','true');el.innerHTML=ICON[name];return el;}
+const VERSION=chrome.runtime.getManifest().version;
 let tab=null;
 let items=[];
-let probe=null;
+let probes=[];
+let viewSince=0;
 let job=null;
 let pageState=null;
 let contentReady=true;
@@ -72,11 +74,13 @@ function groupSources(all){
     const hasVideo=members.some(x=>(x.kind==='video'&&x.check?.status!=='audio_only')||x.kind==='page'||x.check?.status==='video_audio'||x.check?.status==='video_only'||(['hls','dash'].includes(x.kind)&&x.check?.status!=='audio_only'));
     const relatedAudio=members.filter(x=>x.check?.status==='audio_only'||x.kind==='audio');
     return {primary,members,hasVideo,relatedAudio};
-  }).sort((a,b)=>score(b.primary)-score(a.primary));
+  }).sort((a,b)=>Number(isCurrent(b))-Number(isCurrent(a))||score(b.primary)-score(a.primary)||(b.primary.discoveredAt||0)-(a.primary.discoveredAt||0));
 }
+// On single-page sites, videos found since the last URL change come first.
+const isCurrent=group=>group.members.some(x=>(x.discoveredAt||Infinity)>=viewSince);
 function score(item){
   const status=item.check?.status;
-  return (status==='video_audio'?500:status==='video_only'?280:status==='audio_only'?-600:status==='unknown'?15:80)
+  return (status==='video_audio'?500:status==='video_only'?280:status==='audio_only'?-600:status==='unknown'?15:status==='available'?200:80)
     +(item.check?.relatedUrls?.length?130:0)+(item.kind==='page'?75:0)+(item.source==='DOM'?25:0)
     +(quality(item)?15:0)+(item.kind==='video'?40:0);
 }
@@ -150,7 +154,7 @@ function renderRaw(){
     const row=element('div','raw-row');const left=element('div','raw-left');
     const kind={hls:'Streaming HLS',dash:'Streaming DASH',video:'Video',audio:'Audio',page:'Pagina'}[item.kind]||'Risorsa';
     left.append(element('div','raw-title',titleFor(item)));
-    const status={video_audio:'video + audio',video_only:'solo video',audio_only:'solo audio',unknown:'non verificata'}[item.check?.status] || 'da analizzare';
+    const status={video_audio:'video + audio',video_only:'solo video',audio_only:'solo audio',available:'disponibile',unknown:'non verificata'}[item.check?.status] || 'da analizzare';
     left.append(element('div','raw-detail',`${kind} · ${status}`));
     const actions=element('div','raw-actions');
     const copy=element('button','tiny-button','Copia');copy.addEventListener('click',()=>void navigator.clipboard.writeText(item.url).then(()=>showNotice('Indirizzo copiato.',true)).catch(()=>showNotice('Non riesco a copiare.')));
@@ -174,7 +178,7 @@ async function cancelDownload(){
   }catch(e){showNotice(String(e.message||e));}
 }
 function render(){
-  const actual=groupSources([...items,...(probe?[probe]:[])]);
+  const actual=groupSources([...items,...probes.filter(p=>!items.some(i=>i.url===p.url))]);
   groups=actual;
   const main=actual.filter(g=>g.hasVideo);
   $('results').replaceChildren();
@@ -199,7 +203,7 @@ async function refresh(){
   if(!tab)return;
   try{
     const r=await request('get');if(!r?.ok)throw Error(r?.error||'Errore nel caricamento');
-    items=r.items||[];probe=r.probe||null;job=r.job||null;pageState=r.state||null;render();
+    items=r.items||[];probes=[r.probe||[]].flat();viewSince=r.view||0;job=r.job||null;pageState=r.state||null;render();
   }catch(e){showNotice(e.message||String(e));}
 }
 async function verifyOne(item){
@@ -278,7 +282,7 @@ async function beginDownload(){
     }
     if(!r?.ok)throw Error(r?.error||'Non riesco ad avviare il download.');
     closeSaveImmediately();
-    showNotice(r.via==='native' ? 'Il download appare nella scheda del video.' : 'Download avviato in Chrome.',true);
+    showNotice(r.via==='native' ? 'Il download appare nella scheda del video.' : 'Download avviato in Chrome: qui vedrai l’esito.',true);
     await refresh();
   }catch(e){$('saveError').textContent=String(e.message||e);$('saveError').hidden=false;}
   finally{saveBusy=false;$('startDownload').disabled=false;}
@@ -334,7 +338,10 @@ async function rescanPage(){
   await refresh();
   return true;
 }
-async function probePage(){
+async function pageFrames(){
+  try{return (await chrome.tabs.sendMessage(tab.id,{type:'frames'},{frameId:0}))?.frames||[];}catch{return [];}
+}
+async function probePage(automatic=false){
   if(!tab?.url?.startsWith('http'))return showNotice('Questa pagina non può essere analizzata.');
   $('analyzePage').disabled=true;$('emptyAnalyze').disabled=true;
   showNotice('Cerco un video nella pagina…');
@@ -343,18 +350,29 @@ async function probePage(){
       if(!await rescanPage())throw Error('Brook non è attivo in questa scheda. Ricarica la pagina (F5) e avvia il video.');
       if(items.length){showNotice('Video trovato nella pagina.',true);return;}
     }
-    const r=await request('probe',{url:tab.url});
+    const r=await request('probe',{url:tab.url,frames:await pageFrames()});
     if(!r?.ok)throw Error(r?.error||'Nessun video individuato');
     showNotice('Pagina analizzata.',true);await refresh();
-  }catch(e){showNotice(String(e.message||e));}
+  }catch(e){
+    // An unrequested analysis that finds nothing is not an error: the empty state already explains it.
+    showNotice(automatic?'':String(e.message||e));
+  }
   finally{$('analyzePage').disabled=false;$('emptyAnalyze').disabled=false;}
+}
+// Once per address, when nothing was detected by itself.
+async function autoProbe(){
+  if(items.length||probes.length||pageState?.drm||!contentReady||!tab?.url?.startsWith('http'))return;
+  const key=`auto_${tab.id}`;
+  if((await chrome.storage.session.get(key))[key]===tab.url)return;
+  await chrome.storage.session.set({[key]:tab.url});
+  await probePage(true);
 }
 $('activityCancel').addEventListener('click',()=>void cancelDownload());
 $('refresh').addEventListener('click',()=>void refresh());
 $('emptyAnalyze').addEventListener('click',()=>void probePage());
 $('analyzePage').addEventListener('click',()=>void probePage());
 $('checkSources').addEventListener('click',()=>void verifyPending(12));
-$('clear').addEventListener('click',async()=>{await request('clear');probe=null;showNotice('Elenco pulito.',true);await refresh();});
+$('clear').addEventListener('click',async()=>{await request('clear');probes=[];showNotice('Elenco pulito.',true);await refresh();});
 $('closeSave').addEventListener('click',closeSave);$('cancelSave').addEventListener('click',closeSave);
 $('startDownload').addEventListener('click',()=>void beginDownload());
 $('filename').addEventListener('keydown',event=>{if(event.key==='Enter')void beginDownload();});
@@ -373,13 +391,13 @@ document.addEventListener('keydown',event=>{if(event.key==='Escape'){closePrevie
   await refresh();
   try{
     const r=await request('ping');
-    const aligned=r?.extensionVersion==='1.1.0'&&r?.version==='1.1.0';
+    const aligned=r?.extensionVersion===VERSION&&r?.version===VERSION;
     engineReady=!!r?.ok&&!!r.ytDlpInstalled&&!!r.ffmpegReady&&aligned;
     $('connectionText').textContent=engineReady?'Pronto':(!r?.ok?'Motore offline':(!aligned?'Aggiornamento richiesto':'Motore offline'));
     if(r?.ok && !aligned)showNotice('Le versioni dell’estensione e del motore locale non coincidono. Ricarica Brook da chrome://extensions e reinstalla il motore dalla stessa versione del progetto.');
     else if(r?.ok && !r.ffmpegReady)showNotice('FFmpeg non disponibile nel motore locale: non posso unire audio e video. Riavvia Chrome dopo aver installato FFmpeg.');
     $('connection').classList.toggle('offline',!engineReady);
-    if(engineReady)void verifyPending(5);
+    if(engineReady){void verifyPending(5);void autoProbe();}
   }catch{
     $('connectionText').textContent='Motore offline';$('connection').classList.add('offline');
   }

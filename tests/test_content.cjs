@@ -4,11 +4,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 let onMessage;
+let onManifest;
 const sent = [];
 const context = {
   URL, Map, setTimeout: () => 0,
   location: {href:'https://example.com/watch'},
-  document: {readyState:'complete',title:'Demo',addEventListener(){},querySelector:()=>null,querySelectorAll:()=>[]},
+  window: {addEventListener(){}},
+  document: {readyState:'complete',title:'Demo',addEventListener(type,fn){if(type==='brook:media')onManifest=fn;},querySelector:()=>null,querySelectorAll:()=>[]},
   performance: {getEntriesByType:()=>[{name:'https://example.com/master.m3u8'}]},
   MutationObserver: class { observe(){} },
   PerformanceObserver: class { observe(){} },
@@ -23,5 +25,14 @@ assert.equal(sent.length,1);
 rescan();
 assert.equal(sent.length,2,'known media must be reported again after a rescan');
 assert.equal(sent[1].item.url,'https://example.com/master.m3u8');
+onManifest({detail:JSON.stringify({url:'https://example.com/api/1',kind:'hls'})});
+onManifest({detail:JSON.stringify({url:'https://example.com/api/1',kind:'hls'})});
+onManifest({detail:JSON.stringify({url:'javascript:alert(1)',kind:'hls'})});
+onManifest({detail:JSON.stringify({url:'https://example.com/api/2',kind:'evil'})});
+onManifest({detail:'not json'});
+assert.equal(sent.length,3,'one valid manifest, reported once; forged events ignored');
+assert.equal(sent[2].item.source,'body');
+rescan();
+assert.equal(sent.length,5,'manifests are reported again after a rescan');
 onMessage({type:'other'},{},()=>assert.fail('unexpected reply'));
 console.log('OK: rescan reports known media again');

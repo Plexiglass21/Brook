@@ -7,7 +7,7 @@
 
   A lightweight Chrome extension for discovering and saving supported video resources from the browser.
 
-  ![Version](https://img.shields.io/badge/version-1.1.0-5a786a)
+  ![Version](https://img.shields.io/badge/version-1.2.0-5a786a)
   ![Chrome](https://img.shields.io/badge/Chrome-Manifest%20V3-5a786a)
   ![License](https://img.shields.io/badge/license-MIT-5a786a)
   ![Platform](https://img.shields.io/badge/native%20engine-Windows%20%7C%20macOS-5a786a)
@@ -55,9 +55,10 @@ The examples show third-party page content for illustration; Brook is not affili
 
 ## Features
 
-- **Automatic media discovery:** identifies supported media resources from page HTML and network activity.
+- **Automatic media discovery:** identifies media from page HTML, network activity, requests made by the page's players, and the content of HLS/DASH manifests, even when the URL has no recognizable extension.
+- **Automatic page analysis:** when nothing is detected, opening Brook asks the local engine to analyze the page and its embedded players.
 - **Clean, compact interface:** displays detected items with available details such as title, resolution and duration.
-- **Direct downloads:** saves recognized direct files (for example MP4 or WebM) using Chrome's built-in download API, **without installing Python**.
+- **Direct downloads:** saves recognized direct files (for example MP4 or WebM) using Chrome's built-in download API, **without installing Python**. If the site refuses the request, Brook retries through the local engine when available.
 - **Streaming support:** processes HLS and DASH sources through the optional local engine.
 - **Video previews:** plays directly available previews or generates previews locally with FFmpeg when supported.
 - **Download options:** lets you choose the filename, output format, save location, and available quality/audio tracks when the source and engine expose them.
@@ -101,10 +102,10 @@ The native engine uses Chrome **Native Messaging** to communicate with a locally
 2. Install yt-dlp:
 
    ```powershell
-   py -3 -m pip install --upgrade yt-dlp
+   py -3 -m pip install --upgrade "yt-dlp[default,curl-cffi]"
    ```
 
-3. Install **FFmpeg**, including `ffprobe`, and make both accessible on your `PATH`. Check with `ffmpeg -version` and `ffprobe -version`.
+3. Install **FFmpeg**, including `ffprobe`, and make both accessible on your `PATH`. Check with `ffmpeg -version` and `ffprobe -version`. For full YouTube support also install [Deno](https://deno.com) (`winget install DenoLand.Deno`).
 4. Go to `chrome://extensions`, find Brook, and copy the 32-character **ID**.
 5. Open PowerShell in the project's root folder and run:
 
@@ -118,11 +119,11 @@ The installer creates a machine-specific Native Messaging configuration in the `
 
 #### macOS
 
-1. Install **Python 3**, **yt-dlp**, and **FFmpeg/FFprobe** (for example, FFmpeg using Homebrew: `brew install ffmpeg`).
+1. Install **Python 3**, **yt-dlp**, and **FFmpeg/FFprobe** (for example, FFmpeg using Homebrew: `brew install ffmpeg`). For full YouTube support also install Deno (`brew install deno`).
 2. Install yt-dlp with the Python interpreter that will be used by the host:
 
    ```bash
-   python3 -m pip install --upgrade yt-dlp
+   python3 -m pip install --upgrade "yt-dlp[default,curl-cffi]"
    ```
 
    If your Python installation prevents system-level `pip` changes, use a suitable Python environment before running the installer.
@@ -155,6 +156,8 @@ By default, native-engine downloads are stored in `Downloads/Brook/` unless you 
 | --- | --- |
 | **Engine offline / Motore offline** | Install Python, yt-dlp and FFmpeg; run the native installer with the correct extension ID; restart Chrome. |
 | **No video detected** | Play the video, refresh the page and try again. Not all websites expose supported sources. |
+| **The site refuses the request (403)** | Install the browser support: `pip install -U "yt-dlp[default,curl-cffi]"`. |
+| **Update required / Aggiornamento richiesto** | Reload Brook from `chrome://extensions` and restart Chrome, so that the extension and the engine run the same version. |
 | **Download options missing** | Quality, audio languages and formats depend on what the source and analysis provide. |
 | **Folder picker does not open on macOS** | Ensure the configured Python supports `tkinter`, or disable manual destination selection. |
 | **Native engine stopped working after moving the project** | Re-run the OS-specific installer from the new permanent folder. |
@@ -181,13 +184,15 @@ No real video downloads are performed by these tests:
 ```bash
 python -m unittest discover -s tests -v
 node tests/test_background.cjs
+node tests/test_content.cjs
+node tests/test_hook.cjs
 ```
 
 Node.js is only required to run the JavaScript tests, **not** to use Brook.
 
 ## Privacy and permissions
 
-Brook requests access to browser tabs, web requests, downloads and Native Messaging to discover media and perform its features. This includes permissions for HTTP/HTTPS pages. The native engine may contact the original media website to inspect/download a source.
+Brook requests access to browser tabs, page navigation, web requests, downloads and Native Messaging to discover media and perform its features. This includes permissions for HTTP/HTTPS pages. The native engine may contact the original media website to inspect/download a source.
 
 See [PRIVACY.md](PRIVACY.md) for the project's current privacy information. Never share personal Native Messaging manifests, authentication tokens, signed URLs or private media links in Issues.
 
@@ -201,4 +206,4 @@ Released under the [MIT License](LICENSE). See the license for redistribution an
 
 ---
 
-<div align="center"><sub>Brook v1.1.0 · An independent, experimental open-source project.</sub></div>
+<div align="center"><sub>Brook v1.2.0 · An independent, experimental open-source project.</sub></div>

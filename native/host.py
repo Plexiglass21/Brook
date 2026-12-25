@@ -1,8 +1,9 @@
-"""Brook v1 — Native Messaging host.
+"""Brook v1.2 — Native Messaging host.
 
 yt-dlp + FFmpeg download public, non-DRM media. No cookies, passwords,
 network listeners or DRM circumvention. Native stdout contains ONLY framed JSON.
 """
+import importlib.util
 import ipaddress
 import json
 import os
@@ -22,9 +23,10 @@ import time
 import shutil
 import xml.etree.ElementTree as ET
 
-HOST_VERSION = '1.1.0'
+HOST_VERSION = '1.2.0'
 OUT_DIR = Path.home() / 'Downloads' / 'Brook'
 MAX_MESSAGE = 1024 * 1024
+MEDIA_SUFFIXES = ('.mp4','.mkv','.webm','.mov','.m4v','.ts','.flv','.avi','.ogv','.mp3','.m4a')
 CANCEL = threading.Event()
 PROCESS_LOCK = threading.Lock()
 current_process = None
@@ -135,8 +137,68 @@ def valid_url(raw):
         return False
 
 
+def js_runtime():
+    """(name, path) of a JavaScript runtime for yt-dlp, or None. Chrome may run with a stale PATH."""
+    suffix = '.exe' if os.name == 'nt' else ''
+    folders = [Path.home() / '.deno' / 'bin', Path('/opt/homebrew/bin'), Path('/usr/local/bin')]
+    if os.environ.get('LOCALAPPDATA'):
+        folders.append(Path(os.environ['LOCALAPPDATA']) / 'Microsoft' / 'WinGet' / 'Links')
+    for name in ('deno', 'node'):
+        found = shutil.which(name) or next((str(f / (name + suffix)) for f in folders if (f / (name + suffix)).is_file()), None)
+        if found:
+            return name, found
+    return None
+
+
+def can_impersonate():
+    return importlib.util.find_spec('curl_cffi') is not None
+
+
 def base_cmd():
-    return [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--no-warnings', '--socket-timeout', '15']
+    cmd = [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--socket-timeout', '15']
+    runtime = js_runtime()
+    if runtime:
+        cmd += ['--js-runtimes', ':'.join(runtime)]
+    return cmd
+
+
+def is_refusal(output):
+    """The server answered, but refused this client: worth one retry as a browser."""
+    return bool(re.search(r'HTTP Error 403|Cloudflare|TLS fingerprint|impersonat', output or '', re.I))
+
+
+def with_impersonation(cmd):
+    end = cmd.index('--')
+    return cmd[:end] + ['--impersonate', 'chrome'] + cmd[end:]
+
+
+def run_ytdlp(cmd, timeout):
+    """Run a short yt-dlp analysis; impersonate a browser only after a refusal (it is slower and less stable)."""
+    deadline = time.monotonic() + timeout
+    def run(command):
+        return subprocess.run(command, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                              timeout=max(1, deadline - time.monotonic()), stdin=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    result = run(cmd)
+    if result.returncode and is_refusal(result.stderr) and can_impersonate():
+        result = run(with_impersonation(cmd))
+    return result
+
+
+def explain_failure(output):
+    """Turn yt-dlp output into one useful sentence."""
+    lines = [x.strip() for x in str(output or '').splitlines() if x.strip()]
+    error = next((x for x in reversed(lines) if x.startswith('ERROR')), lines[-1] if lines else '')
+    if re.search(r'\bDRM\b', error):
+        return 'Video protetto da DRM: Brook non può scaricarlo.'
+    if re.search(r'sign in|log ?in|cookies|members[- ]only|private video', error, re.I):
+        return 'Il sito richiede l’accesso con un account: Brook non usa le tue credenziali.'
+    if is_refusal(error):
+        return ('Il sito ha rifiutato la richiesta (403).' if can_impersonate() else
+                'Il sito ha rifiutato la richiesta. Installa il supporto browser: pip install -U "yt-dlp[default,curl-cffi]"')
+    if 'JavaScript runtime' in str(output) and js_runtime() is None:
+        return 'Per questo sito serve un motore JavaScript: installa Deno (deno.com) e riavvia Chrome. ' + safe_error(error)
+    return safe_error(error)
 
 
 def safe_error(message):
@@ -249,6 +311,27 @@ def manifest_relations(url, referer=None):
         return []
 
 
+def probe_streams(url, referer=None):
+    """(has_video, has_audio, height) read from a remote source; all falsy when it cannot be read."""
+    ffprobe = ffmpeg_tools()[1]
+    if not ffprobe:
+        return False, False, None
+    cmd = [ffprobe, '-v', 'error']
+    if referer and valid_url(referer):
+        cmd += ['-headers', f'Referer: {referer}\r\n']
+    cmd += ['-show_entries', 'stream=codec_type,height', '-of', 'json', url]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                timeout=12, stdin=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        streams = json.loads(result.stdout or '{}').get('streams') or []
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False, False, None
+    heights = [x['height'] for x in streams if x.get('codec_type') == 'video' and isinstance(x.get('height'), int)]
+    return (any(x.get('codec_type') == 'video' for x in streams),
+            any(x.get('codec_type') == 'audio' for x in streams), max(heights, default=None))
+
+
 def inspect_source(message):
     """Analyze one media URL, its quality options and manifest-declared children."""
     url = message.get('url')
@@ -262,14 +345,11 @@ def inspect_source(message):
         cmd += ['--add-headers', f'Referer:{referer}']
     cmd += ['--', url]
     try:
-        response = subprocess.run(cmd, capture_output=True, text=True,
-                                  encoding='utf-8', errors='replace', timeout=20,
-                                  stdin=subprocess.DEVNULL,
-                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        response = run_ytdlp(cmd, 20)
     except (subprocess.TimeoutExpired, OSError):
         return {'status':'unknown','message':'Sorgente non verificabile', 'relatedUrls':relations}
     if response.returncode != 0:
-        return {'status':'unknown','message':'Il sito non consente l’analisi', 'relatedUrls':relations}
+        return {'status':'unknown','message':explain_failure(response.stderr), 'relatedUrls':relations}
     try:
         data = json.loads(response.stdout)
     except (TypeError, json.JSONDecodeError):
@@ -283,8 +363,15 @@ def inspect_source(message):
         lang = str(f.get('language') or '').strip()
         if lang and lang.lower() not in ('none','und','unknown') and lang not in langs:
             langs.append(lang[:24])
+    height = heights[0] if heights else None
+    # Many sources do not declare their codecs: look at the media itself before judging.
+    undeclared = any(f.get('vcodec') in (None, '') or f.get('acodec') in (None, '') for f in formats)
+    if undeclared and not (video and audio):
+        has_video, has_audio, real_height = probe_streams(url, referer)
+        video, audio = video or has_video, audio or has_audio
+        height = height or real_height
     if not video and not audio:
-        status = 'unknown'
+        status = 'available' if formats else 'unknown'
     elif video and audio:
         status = 'video_audio'
     elif video:
@@ -292,7 +379,7 @@ def inspect_source(message):
     else:
         status = 'audio_only'
     return {
-        'status':status, 'height': heights[0] if heights else None,
+        'status':status, 'height': height,
         'qualities': heights, 'languages': langs[:12],
         'title': str(data.get('title') or '')[:140],
         'duration': data.get('duration') if isinstance(data.get('duration'), (int,float)) else None,
@@ -300,6 +387,7 @@ def inspect_source(message):
         'message': {'video_audio':'Video e audio disponibili',
                     'video_only':'Solo video: scegli o collega una traccia audio',
                     'audio_only':'Solo audio',
+                    'available':'Sorgente raggiungibile, tracce non dichiarate',
                     'unknown':'Tracce non identificabili'}[status]
     }
 
@@ -313,8 +401,7 @@ def locate_downloaded_file(directory, stem, reported_file=''):
                 return path
         except (OSError, ValueError):
             pass
-    allowed = {'.mp4','.mkv','.webm','.mov','.m4v','.ts','.flv','.avi','.ogv','.mp3','.m4a'}
-    for suffix in allowed:
+    for suffix in MEDIA_SUFFIXES:
         path = directory / (stem + suffix)
         if path.is_file():
             return path
@@ -380,37 +467,73 @@ def convert_windows_mp4(src, ffmpeg=None, ffprobe=None):
             except OSError: pass
 
 
+def probe_item(data, page_url, fallback_title):
+    """Describe one yt-dlp entry with an address that can be downloaded on its own."""
+    formats = [f for f in data.get('formats') or [data] if isinstance(f, dict)]
+    if any(f.get('has_drm') is True for f in formats) and all(f.get('has_drm') for f in formats):
+        return None
+    url, kind = data.get('webpage_url'), 'page'
+    if not valid_url(url) or url.split('#')[0] == page_url.split('#')[0]:
+        # Several videos share the page address: use the media address instead.
+        best = formats[-1] if formats else {}
+        url = best.get('manifest_url') or best.get('url')
+        protocol = str(best.get('protocol') or '')
+        kind = 'hls' if 'm3u8' in protocol else 'dash' if 'dash' in protocol else 'video'
+    if not valid_url(url):
+        return None
+    height = data.get('height')
+    return {'url': url, 'title': str(data.get('title') or fallback_title)[:160], 'kind': kind,
+            'source': 'yt-dlp', 'pageUrl': page_url, 'formatCount': len(formats),
+            'height': height if isinstance(height, int) else None}
+
+
+def probe_page(url, referer, timeout):
+    """Return (items, error) for one page address."""
+    cmd = base_cmd() + ['--dump-single-json', '--skip-download', '--no-color', '--playlist-items', '1:12']
+    if referer and valid_url(referer):
+        cmd += ['--add-headers', f'Referer:{referer}']
+    try:
+        result = run_ytdlp(cmd + ['--', url], timeout)
+    except subprocess.TimeoutExpired:
+        return [], 'Analisi scaduta. Riprova dopo aver avviato il video.'
+    except OSError as exc:
+        return [], safe_error(exc)
+    try:
+        data = json.loads(result.stdout or 'null')
+    except json.JSONDecodeError:
+        data = None
+    if not isinstance(data, dict):
+        return [], explain_failure(result.stderr) if result.returncode else 'Il motore non ha restituito informazioni leggibili.'
+    title = str(data.get('title') or 'Video da pagina')
+    if data.get('_type') == 'playlist':
+        items = [probe_item(x, url, title) for x in data.get('entries') or [] if isinstance(x, dict)]
+        items = list({x['url']: x for x in items if x}.values())
+        return items, '' if items else 'Nessun video scaricabile in questa pagina.'
+    # A single video: the page address lets yt-dlp choose quality and tracks at download time.
+    return [{'url': url, 'title': title[:160], 'kind': 'page', 'source': 'yt-dlp', 'pageUrl': referer or url,
+             'formatCount': len(data.get('formats') or []), 'height': data.get('height')}], ''
+
+
 def handle_probe(message):
     url = message.get('url')
     if not valid_url(url):
         send({'ok': False, 'error': 'URL non valido o indirizzo locale non consentito.'})
         return
-    cmd = base_cmd() + ['--dump-single-json', '--skip-download', '--no-color', '--', url]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=65, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        send({'ok': False, 'error': 'Analisi scaduta. Riprova dopo aver avviato il video.'})
-        return
-    except Exception as exc:
-        send({'ok': False, 'error': safe_error(exc)})
-        return
-    if result.returncode != 0:
-        send({'ok': False, 'error': safe_error(result.stderr.splitlines()[-1] if result.stderr else 'Sorgente non supportata')})
-        return
-    try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        send({'ok': False, 'error': 'Il motore non ha restituito informazioni leggibili.'})
-        return
-    formats = data.get('formats') or []
-    if not formats and not data.get('url') and data.get('_type') == 'playlist':
-        send({'ok': False, 'error': 'La pagina sembra essere una playlist, non un singolo video.'})
-        return
-    title = str(data.get('title') or 'Video da pagina')[:160]
-    send({'ok': True, 'item': {
-        'url': url, 'title': title, 'kind': 'page', 'source': 'yt-dlp',
-        'pageUrl': url, 'formatCount': len(formats), 'height': data.get('height'),
-    }})
+    items, error = probe_page(url, None, 65)
+    if not items:
+        frames = message.get('frames')
+        frames = [x for x in frames if valid_url(x) and x != url][:4] if isinstance(frames, list) else []
+        deadline = time.monotonic() + 60
+        for frame in frames:
+            if time.monotonic() >= deadline:
+                break
+            items, _ = probe_page(frame, url, min(30, max(1, deadline - time.monotonic())))
+            if items:
+                break
+    if items:
+        send({'ok': True, 'item': items[0], 'items': items})
+    else:
+        send({'ok': False, 'error': error})
 
 
 def ffmpeg_tools():
@@ -455,6 +578,52 @@ def analyze_file(path, ffprobe):
     streams = json.loads(result.stdout).get('streams') or []
     return (any(x.get('codec_type') == 'video' for x in streams),
             any(x.get('codec_type') == 'audio' for x in streams))
+
+
+def fix_extension(path, ffprobe):
+    """Servers with a generic Content-Type leave yt-dlp without an extension: read the container."""
+    if path.suffix.lower() in MEDIA_SUFFIXES:
+        return path
+    result = subprocess.run([ffprobe,'-v','error','-show_entries','format=format_name','-of','json',str(path)],
+                            capture_output=True,text=True,encoding='utf-8',errors='replace',
+                            timeout=35,stdin=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    name = str((json.loads(result.stdout or '{}').get('format') or {}).get('format_name') or '')
+    suffix = next((ext for key,ext in (('mp4','.mp4'),('matroska','.mkv'),('mpegts','.ts'),('flv','.flv'),('avi','.avi'),('ogg','.ogv')) if key in name),'.mp4')
+    target = path.with_suffix(suffix)
+    os.replace(path,target)
+    return target
+
+
+def follow_download(cmd):
+    """Run a download, forwarding its progress. Returns (exit code, last output lines, reported file)."""
+    proc = start_process(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                         text=True,encoding='utf-8',errors='replace',bufsize=1)
+    tail = []
+    last_percent = -1
+    reported_file = ''
+    for line in proc.stdout:
+        value = line.strip()
+        if not value: continue
+        if value.startswith('BROOK_SAVED_FILE='):
+            reported_file = value.split('=',1)[1]
+        match = re.search(r'\[download\]\s+([\d.]+)%',value)
+        if match:
+            whole = min(100,max(0,int(float(match.group(1)))))
+            if whole != last_percent:
+                last_percent = whole
+                send({'type':'progress','status':'downloading','percent':whole,
+                      'message':f'Download della traccia: {whole}%'})
+            continue
+        tail = (tail + [value])[-30:]
+        if '[Merger]' in value or '[VideoRemuxer]' in value or '[Fixup' in value:
+            send({'type':'progress','status':'merging','message':'Unisco audio e video…'})
+        elif 'Destination:' in value:
+            send({'type':'progress','status':'downloading','message':'Scarico le tracce…'})
+    proc.stdout.close()
+    code = proc.wait()
+    end_process()
+    return code,'\n'.join(tail),reported_file
 
 
 def handle_download(message):
@@ -507,13 +676,14 @@ def handle_download(message):
         return
     send({'type':'progress','status':'starting','message':'Preparo il download…'})
     if height:
-        video_selector = f'bv[height<={height}]'
-        combined_selector = f'b[height<={height}]'
+        video_selector = f'bv[height<=?{height}]'
+        combined_selector = f'b[height<=?{height}]'
     else:
         video_selector = 'bv'
         combined_selector = 'b'
     audio_selector = f'ba[language={language}]/ba' if language else 'ba'
-    fmt = f'{video_selector}+({audio_selector})/{combined_selector}'
+    # The last choice is a video without sound: accepted below only when the user allowed it.
+    fmt = f'{video_selector}+({audio_selector})/{combined_selector}/{video_selector}'
 
     try:
         # All intermediate audio/video tracks live in this disposable directory.
@@ -542,34 +712,15 @@ def handle_download(message):
                     cmd += ['--add-headers',f'Referer:{referer}']
                 cmd += ['--print','after_move:BROOK_SAVED_FILE=%(filepath)s','--',url]
             check_cancelled(work_dir)
-            proc = start_process(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-                                 text=True,encoding='utf-8',errors='replace',bufsize=1)
-            last = ''
-            last_percent = -1
-            reported_file = ''
-            for line in proc.stdout:
-                value = line.strip()
-                if not value: continue
-                last = value
-                if value.startswith('BROOK_SAVED_FILE='):
-                    reported_file = value.split('=',1)[1]
-                match = re.search(r'\[download\]\s+([\d.]+)%',value)
-                if match:
-                    whole = min(100,max(0,int(float(match.group(1)))))
-                    if whole != last_percent:
-                        last_percent = whole
-                        send({'type':'progress','status':'downloading','percent':whole,
-                              'message':f'Download della traccia: {whole}%'})
-                elif '[Merger]' in value or '[VideoRemuxer]' in value or '[Fixup' in value:
-                    send({'type':'progress','status':'merging','message':'Unisco audio e video…'})
-                elif 'Destination:' in value:
-                    send({'type':'progress','status':'downloading','message':'Scarico le tracce…'})
-            code = proc.wait()
-            end_process()
+            code,output,reported_file = follow_download(cmd)
             check_cancelled(work_dir)
+            if code != 0 and not audio_url and is_refusal(output) and can_impersonate():
+                send({'type':'progress','status':'starting','message':'Il sito ha rifiutato la richiesta: riprovo come browser…'})
+                code,output,reported_file = follow_download(with_impersonation(cmd))
+                check_cancelled(work_dir)
             if code != 0:
                 send({'type':'done','ok':False,'message':
-                      'Download o unione non riuscita. '+safe_error(last)})
+                      'Download non riuscito. '+explain_failure(output)})
                 return
             output_file = locate_downloaded_file(work_dir,file_name,reported_file)
             if not output_file or not output_file.is_file() or output_file.stat().st_size == 0:
@@ -585,6 +736,7 @@ def handle_download(message):
                 send({'type':'done','ok':False,'message':
                       'Il video non contiene audio. Nessun file incompleto è stato salvato: prova una sorgente completa oppure abbina la traccia audio nelle opzioni di salvataggio.'})
                 return
+            output_file = fix_extension(output_file,ffprobe)
             warning = ''
             if windows_mp4:
                 send({'type':'progress','status':'converting',
@@ -705,7 +857,8 @@ def main():
                 installed, version = False, None
             ffmpeg_bin, ffprobe_bin = ffmpeg_tools()
             send({'ok': True, 'version': HOST_VERSION, 'ytDlpInstalled': installed, 'ytDlpVersion': version,
-                  'ffmpegReady': bool(ffmpeg_bin and ffprobe_bin)})
+                  'ffmpegReady': bool(ffmpeg_bin and ffprobe_bin),
+                  'impersonation': can_impersonate(), 'jsRuntime': (js_runtime() or (None,))[0]})
         elif action == 'probe':
             handle_probe(msg)
         elif action == 'inspect':
