@@ -7,6 +7,7 @@ const {webcrypto} = require('node:crypto');
 let onMessage;
 let downloaded;
 let nativeMessage;
+let nativeReply;
 const store = new Map();
 const event = callback => ({addListener(fn) { if (callback) callback(fn); }});
 const chrome = {
@@ -22,7 +23,7 @@ const chrome = {
   runtime: {
     onMessage:event(fn=>{onMessage=fn;}),
     connectNative: () => {
-      const port = {onMessage: event(),onDisconnect: event(),postMessage(message) {nativeMessage=message;},disconnect(){}};
+      const port = {onMessage: event(fn=>{nativeReply=fn;}),onDisconnect: event(),postMessage(message) {nativeMessage=message;},disconnect(){}};
       return port;
     }
   }
@@ -45,5 +46,16 @@ function send(message) {return new Promise(resolve=>onMessage(message,{},resolve
   assert.equal(nativeMessage.fileName,'Film');
   assert.equal(nativeMessage.askWhere,true);
   assert.equal(nativeMessage.referer,'https://example.com/');
+  await send({type:'cancel',tabId:12});
+  assert.equal(nativeMessage.action,'cancel');
+  nativeReply({type:'progress',status:'downloading',percent:50});
+  assert.equal((await send({type:'get',tabId:12})).job.status,'cancelling');
+  nativeReply({type:'done',ok:false,cancelled:true,message:'Download annullato.'});
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal((await send({type:'get',tabId:12})).job.status,'cancelled');
+  await new Promise(resolve=>onMessage({type:'state',drm:true,playing:false},{tab:{id:12}},resolve));
+  await new Promise(resolve=>onMessage({type:'state',drm:false,playing:true},{tab:{id:12}},resolve));
+  const {state} = await send({type:'get',tabId:12});
+  assert.equal(state.drm && state.playing,true);
   console.log('OK: direct saveAs + filename, default folder, native message');
 })().catch(error=>{console.error(error);process.exit(1);});

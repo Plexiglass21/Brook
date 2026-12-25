@@ -7,6 +7,8 @@ const jobQueues = new Map();
 const MAX_ITEMS = 40;
 const queues = new Map();
 const activePorts = new Map();
+const cancelling = new Set();
+const RUNNING = new Set(['starting','selecting','downloading','merging','converting','cancelling']);
 const allowedProtocols = /^https?:\/\//i;
 
 function getKind(url, mime = '') {
@@ -123,8 +125,17 @@ async function addCandidate(tabId, data) {
 async function clearTab(tabId) {
   if (!Number.isInteger(tabId) || tabId < 0) return;
   await enqueue(tabId, async () => {
-    await chrome.storage.session.remove([`items_${tabId}`, `probe_${tabId}`]);
+    await chrome.storage.session.remove([`items_${tabId}`, `probe_${tabId}`, `state_${tabId}`]);
     await badge(tabId, 0);
+  });
+}
+
+// What the page's players are doing: explains to the user why the list is empty.
+async function addState(tabId, data) {
+  await enqueue(tabId, async () => {
+    const key = `state_${tabId}`;
+    const old = (await chrome.storage.session.get(key))[key] || {};
+    await chrome.storage.session.set({[key]: {drm: !!(old.drm || data?.drm), playing: !!(old.playing || data?.playing)}});
   });
 }
 
@@ -146,7 +157,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading' && changeInfo.url) void clearTab(tabId);
 });
 chrome.tabs.onRemoved.addListener(tabId => {
-  void chrome.storage.session.remove([`items_${tabId}`, `probe_${tabId}`, `job_${tabId}`]);
+  void chrome.storage.session.remove([`items_${tabId}`, `probe_${tabId}`, `job_${tabId}`, `state_${tabId}`]);
 });
 
 function isHttpUrl(url) { return typeof url === 'string' && url.length <= 10000 && allowedProtocols.test(url); }
@@ -174,11 +185,13 @@ async function startNativeDownload(tabId, item, options = {}) {
     await setJob(tabId, {status:askWhere?'selecting':'starting',title:fileName,sourceUrl:url,jobId:portKey,message:askWhere?'Scegli la cartella nella finestra di Windows…':'Avvio download…'});
     port.onMessage.addListener(msg => {
       if (msg?.type === 'progress') {
+        if (cancelling.has(portKey)) return;
         void setJob(tabId, {status:msg.status || 'downloading',title:fileName,message:msg.message||'Download in corso', percent:msg.percent ?? null,sourceUrl:url,jobId:portKey});
       } else if (msg?.type === 'done') {
         void setJob(tabId, {status:msg.cancelled?'cancelled':(msg.ok?'done':'error'),title:fileName,sourceUrl:url,jobId:portKey,message:msg.message || (msg.ok?'Download completato':'Download non riuscito')});
         activePorts.delete(portKey);
         activeByTab.delete(tabId);
+        cancelling.delete(portKey);
         port.disconnect();
       } else if (msg?.type === 'error') {
         void setJob(tabId, {status:'error',title:fileName,sourceUrl:url,jobId:portKey,message:msg.message||'Errore durante il download'});
@@ -186,6 +199,7 @@ async function startNativeDownload(tabId, item, options = {}) {
     });
     port.onDisconnect.addListener(() => {
       const wasActive = activePorts.delete(portKey);
+      cancelling.delete(portKey);
       if (wasActive) {
         activeByTab.delete(tabId);
         void setJob(tabId, {status:'error',title:fileName,sourceUrl:url,jobId:portKey,message:chrome.runtime.lastError?.message || 'Collegamento al motore locale interrotto'});
@@ -210,12 +224,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await addCandidate(tab.id, {...message.item, pageUrl: message.item?.pageUrl || tab.url});
       return {ok:true};
     }
+    if (message?.type === 'state' && sender.tab?.id != null) {
+      await addState(sender.tab.id, message);
+      return {ok:true};
+    }
     const tabId = message?.tabId;
     if (!Number.isInteger(tabId) || tabId < 0) return {ok:false,error:'Scheda non valida'};
     if (message.type === 'get') {
-      const keys = [`items_${tabId}`, `probe_${tabId}`, `job_${tabId}`];
+      const keys = [`items_${tabId}`, `probe_${tabId}`, `job_${tabId}`, `state_${tabId}`];
       const data = await chrome.storage.session.get(keys);
-      return {ok:true,items:data[keys[0]]||[],probe:data[keys[1]]||null,job:data[keys[2]]||null};
+      return {ok:true,items:data[keys[0]]||[],probe:data[keys[1]]||null,job:data[keys[2]]||null,state:data[keys[3]]||null};
+    }
+    if (message.type === 'cancel') {
+      const jobKey = `job_${tabId}`;
+      const current = (await chrome.storage.session.get(jobKey))[jobKey];
+      const portKey = activeByTab.get(tabId);
+      const port = activePorts.get(portKey);
+      if (!port) {
+        // The connection is already gone: do not leave the popup stuck on "running".
+        if (current && RUNNING.has(current.status)) await setJob(tabId, {...current,status:'cancelled',percent:null,message:'Il download non era più attivo.'});
+        return {ok:true};
+      }
+      if (cancelling.has(portKey)) return {ok:true};
+      cancelling.add(portKey);
+      await setJob(tabId, {...current,status:'cancelling',percent:null,message:'Annullo il download…'});
+      port.postMessage({action:'cancel'});
+      return {ok:true};
     }
     if (message.type === 'clear') {
       await clearTab(tabId);

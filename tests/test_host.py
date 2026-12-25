@@ -2,7 +2,10 @@
 import importlib.util
 import io
 from pathlib import Path
+import os
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -13,12 +16,52 @@ spec.loader.exec_module(host)
 
 
 class HostTests(unittest.TestCase):
+    def setUp(self):
+        host.CANCEL.clear()
+
+    def test_cancel_stops_children_and_cleans_up(self):
+        # A real process with a child, as yt-dlp does with FFmpeg.
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+            beat = Path(d) / 'beat'
+            child = f"import time\nwhile True:\n open({str(beat)!r},'a').write('x'); time.sleep(0.05)"
+            parent = ("import subprocess,sys,time;"
+                      f"subprocess.Popen([sys.executable,'-c',{child!r}]);"
+                      "print('[download] 5.0% of x',flush=True);time.sleep(40)")
+            replies = []
+            def on_send(message):
+                replies.append(message)
+                if message.get('percent') == 5:
+                    limit = time.time() + 10
+                    while not beat.exists() and time.time() < limit:
+                        time.sleep(0.05)
+                    host.request_cancel()
+            started = time.time()
+            with patch.object(host, 'OUT_DIR', Path(out)), \
+                 patch.object(host, 'send', side_effect=on_send), \
+                 patch.object(host, 'ffmpeg_tools', return_value=('ffmpeg','ffprobe')), \
+                 patch.object(host, 'base_cmd', return_value=[sys.executable,'-c',parent]):
+                host.handle_download({'url':'https://example.com/a.m3u8','fileName':'Test','askWhere':False})
+            self.assertLess(time.time() - started, 25)
+            self.assertTrue(beat.exists())
+            self.assertTrue(replies[-1].get('cancelled'))
+            self.assertEqual(sum(x.get('type') == 'done' for x in replies), 1)
+            self.assertEqual(os.listdir(out), [])
+            size = beat.stat().st_size
+            time.sleep(0.5)
+            self.assertEqual(beat.stat().st_size, size, 'child process still running')
+
     def test_filename_sanitized(self):
         self.assertEqual(host.safe_filename('  Video: / <test>?  .mp4  '), 'Video test')
         self.assertEqual(host.safe_filename('../outside'), 'outside')  # No folder traversal
         self.assertEqual(host.safe_filename('CON'), '_CON')
         self.assertEqual(host.safe_filename(''), 'Video')
         self.assertEqual(host.safe_filename('Titolo % ok'), 'Titolo % ok')
+
+    def test_unsupported_url_message(self):
+        text = host.safe_error('ERROR: Unsupported URL: https://example.com/a')
+        self.assertIn('non è supportata', text)
+        self.assertNotIn('example.com', text)
+        self.assertEqual(host.safe_error('Errore https://example.com/a'), 'Errore [URL rimossa]')
 
     def test_url_restrictions(self):
         self.assertTrue(host.valid_url('https://example.com/path/stream.m3u8'))

@@ -14,13 +14,79 @@ import sys
 from urllib.parse import urlsplit, urljoin
 from urllib.request import Request, urlopen
 import base64
+import queue
+import signal
 import tempfile
+import threading
+import time
 import shutil
 import xml.etree.ElementTree as ET
 
 HOST_VERSION = '1.1.0'
 OUT_DIR = Path.home() / 'Downloads' / 'Brook'
 MAX_MESSAGE = 1024 * 1024
+CANCEL = threading.Event()
+PROCESS_LOCK = threading.Lock()
+current_process = None
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+def kill_tree(proc):
+    """Stop a process started by Brook together with its children (yt-dlp runs FFmpeg)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill','/PID',str(proc.pid),'/T','/F'],capture_output=True,
+                           stdin=subprocess.DEVNULL,timeout=10,
+                           creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        else:
+            os.killpg(proc.pid,signal.SIGKILL)
+    except (OSError,subprocess.TimeoutExpired):
+        pass
+    if proc.poll() is None:
+        try: proc.kill()
+        except OSError: pass
+
+
+def start_process(cmd, **kwargs):
+    """Start a process that request_cancel() is able to stop."""
+    global current_process
+    proc = subprocess.Popen(cmd,stdin=subprocess.DEVNULL,start_new_session=os.name != 'nt',
+                            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),**kwargs)
+    with PROCESS_LOCK:
+        current_process = proc
+    if CANCEL.is_set():
+        kill_tree(proc)
+    return proc
+
+
+def end_process():
+    global current_process
+    with PROCESS_LOCK:
+        current_process = None
+
+
+def request_cancel():
+    CANCEL.set()
+    with PROCESS_LOCK:
+        if current_process is not None:
+            kill_tree(current_process)
+
+
+def check_cancelled(work_dir):
+    if not CANCEL.is_set():
+        return
+    # Windows can keep files of a killed process locked for a moment.
+    for _ in range(10):
+        shutil.rmtree(work_dir,ignore_errors=True)
+        if not work_dir.exists():
+            break
+        time.sleep(0.3)
+    raise DownloadCancelled()
 
 
 def read_message():
@@ -74,6 +140,8 @@ def base_cmd():
 
 
 def safe_error(message):
+    if 'Unsupported URL' in str(message):
+        return 'Questa pagina non è supportata e non contiene video riconoscibili.'
     return (re.sub(r'https?://\S+', '[URL rimossa]', str(message)).strip()[:320] or 'Operazione non riuscita')
 
 
@@ -289,11 +357,16 @@ def convert_windows_mp4(src, ffmpeg=None, ffprobe=None):
         cmd += ['-b:a','160k']
     cmd += ['-movflags','+faststart',str(tmp)]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True,
-                                encoding='utf-8',errors='replace',stdin=subprocess.DEVNULL,
-                                timeout=2*60*60,
-                                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        if result.returncode or not tmp.is_file() or tmp.stat().st_size == 0:
+        proc = start_process(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            code = proc.wait(timeout=2*60*60)
+        except subprocess.TimeoutExpired:
+            kill_tree(proc)
+            proc.wait()
+            raise
+        finally:
+            end_process()
+        if code or not tmp.is_file() or tmp.stat().st_size == 0:
             return src, 'Non è stato possibile creare un MP4 compatibile; originale mantenuto.'
         os.replace(tmp,dst)
         if src != dst:
@@ -468,10 +541,9 @@ def handle_download(message):
                 if referer and referer != url:
                     cmd += ['--add-headers',f'Referer:{referer}']
                 cmd += ['--print','after_move:BROOK_SAVED_FILE=%(filepath)s','--',url]
-            proc = subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL,text=True,encoding='utf-8',
-                                    errors='replace',bufsize=1,
-                                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            check_cancelled(work_dir)
+            proc = start_process(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                                 text=True,encoding='utf-8',errors='replace',bufsize=1)
             last = ''
             last_percent = -1
             reported_file = ''
@@ -493,6 +565,8 @@ def handle_download(message):
                 elif 'Destination:' in value:
                     send({'type':'progress','status':'downloading','message':'Scarico le tracce…'})
             code = proc.wait()
+            end_process()
+            check_cancelled(work_dir)
             if code != 0:
                 send({'type':'done','ok':False,'message':
                       'Download o unione non riuscita. '+safe_error(last)})
@@ -523,6 +597,7 @@ def handle_download(message):
                 if not has_video or (expect_audio and not has_audio):
                     send({'type':'done','ok':False,'message':'La conversione non ha prodotto un video completo.'})
                     return
+            check_cancelled(work_dir)
             extension = output_file.suffix
             final = out_dir / (file_name + extension)
             if final.exists():
@@ -533,9 +608,14 @@ def handle_download(message):
             result_message = f'Salvato: {final}'
             if warning: result_message += f' — {warning}'
             send({'type':'done','ok':True,'message':result_message})
+    except DownloadCancelled:
+        send({'type':'done','ok':False,'cancelled':True,'message':'Download annullato.'})
     except BrokenPipeError:
         pass
     except (OSError,ValueError,subprocess.TimeoutExpired,json.JSONDecodeError) as exc:
+        if CANCEL.is_set():
+            send({'type':'done','ok':False,'cancelled':True,'message':'Download annullato.'})
+            return
         send({'type':'done','ok':False,'message':'Il download non è stato completato: '+safe_error(exc)})
 
 
@@ -587,16 +667,38 @@ def handle_preview(message):
         send({'ok':False,'error':'Non riesco a creare una breve anteprima per questa sorgente.'})
 
 
+def read_loop(inbox):
+    """Read on a separate thread, so that a cancel arrives while a download is running."""
+    try:
+        while True:
+            msg = read_message()
+            if msg is None:
+                break
+            if isinstance(msg,dict) and msg.get('action') == 'cancel':
+                request_cancel()
+            else:
+                inbox.put(msg)
+    except (OSError,ValueError):
+        pass
+    # Chrome closed the connection: do not leave a download running unattended.
+    request_cancel()
+    inbox.put(None)
+
+
 def main():
+    inbox = queue.Queue()
+    # The main thread keeps doing the work: the macOS folder dialog requires it.
+    threading.Thread(target=read_loop,args=(inbox,),daemon=True).start()
     while True:
-        msg = read_message()
+        msg = inbox.get()
         if msg is None:
             return
         action = msg.get('action') if isinstance(msg, dict) else None
         if action == 'ping':
             try:
                 result = subprocess.run([sys.executable, '-m', 'yt_dlp', '--version'],
-                                        capture_output=True, text=True, timeout=8)
+                                        capture_output=True, text=True, timeout=8,
+                                        stdin=subprocess.DEVNULL)
                 installed = result.returncode == 0
                 version = result.stdout.strip() if installed else None
             except (OSError, subprocess.TimeoutExpired):

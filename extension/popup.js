@@ -17,6 +17,8 @@ let tab=null;
 let items=[];
 let probe=null;
 let job=null;
+let pageState=null;
+let contentReady=true;
 let groups=[];
 let engineReady=false;
 let autoRunning=false;
@@ -86,12 +88,14 @@ function groupInfo(group){
   const site=host(item.pageUrl||item.url);
   return [q, duration, site].filter(Boolean).join(' · ');
 }
-const JOB_RUNNING=new Set(['starting','selecting','downloading','merging','converting']);
+const JOB_RUNNING=new Set(['starting','selecting','downloading','merging','converting','cancelling']);
+// While choosing the folder, the system dialog has its own cancel button.
+const canCancel=value=>JOB_RUNNING.has(value?.status)&&!['selecting','cancelling'].includes(value.status);
 function jobBelongs(group, value){
   return Boolean(value?.sourceUrl && group.members.some(x=>x.url===value.sourceUrl));
 }
 function progressLabel(value){
-  const labels={starting:'Preparo…',selecting:'Scegli la cartella…',downloading:'Scarico…',merging:'Unisco audio e video…',converting:'Ottimizzo…',done:'Salvato',error:'Riprova',cancelled:'Scarica'};
+  const labels={starting:'Preparo…',selecting:'Scegli la cartella…',downloading:'Scarico…',merging:'Unisco audio e video…',converting:'Ottimizzo…',cancelling:'Annullo…',done:'Salvato',error:'Riprova',cancelled:'Scarica'};
   if(value.status==='downloading' && Number.isFinite(Number(value.percent)))return `Scarico ${Math.max(0,Math.min(100,Number(value.percent)))}%`;
   return labels[value.status]||'Scarica';
 }
@@ -125,6 +129,10 @@ function renderCard(group){
   }else save.append(svg('save'),document.createTextNode('Scarica'));
   save.addEventListener('click',()=>openSave(group));
   actions.append(preview,save);card.append(actions);
+  if(canCancel(current)){
+    const cancel=element('button','cancel-button','Annulla download');
+    cancel.addEventListener('click',()=>void cancelDownload());card.append(cancel);
+  }
   if(current && (current.status==='error'||current.status==='done'||current.status==='cancelled')){
     const message=element('div','media-status'+(current.status==='done'?' good':''),current.message||'');
     card.append(message);
@@ -152,6 +160,19 @@ function renderRaw(){
   }
   $('checkSources').disabled=autoRunning||!items.some(i=>!i.check);
 }
+function emptyReason(){
+  if(!tab?.url?.startsWith('http'))return ['Qui non posso guardare.','Brook funziona solo sulle pagine web normali.'];
+  if(!contentReady)return ['Brook non è attivo in questa scheda.','Ricarica la pagina (F5) e avvia il video.'];
+  if(pageState?.drm)return ['Video protetto.','Questo video usa una protezione DRM: Brook non può scaricarlo.'];
+  if(pageState?.playing)return ['Formato non riconosciuto.','Il video è partito, ma non trovo una sorgente che Brook sappia salvare.'];
+  return ['Qui è ancora tutto tranquillo.','Avvia un video nella scheda, poi torna su Brook.'];
+}
+async function cancelDownload(){
+  try{
+    const r=await request('cancel');if(!r?.ok)throw Error(r?.error||'Non riesco ad annullare il download.');
+    await refresh();
+  }catch(e){showNotice(String(e.message||e));}
+}
 function render(){
   const actual=groupSources([...items,...(probe?[probe]:[])]);
   groups=actual;
@@ -159,6 +180,7 @@ function render(){
   $('results').replaceChildren();
   for(const group of main)$('results').append(renderCard(group));
   $('empty').hidden=main.length>0;
+  const [emptyTitle,emptyText]=emptyReason();$('emptyTitle').textContent=emptyTitle;$('emptyText').textContent=emptyText;
   $('summary').textContent=main.length?`${main.length} ${main.length===1?'video trovato':'video trovati'}`:'Avvia il video per trovarlo qui.';
   renderRaw();renderActivity(job,actual);
 }
@@ -166,9 +188,10 @@ function renderActivity(value, allGroups=[]){
   const show=value && !allGroups.some(group=>jobBelongs(group,value));
   $('activity').hidden=!show;
   if(!show)return;
-  $('activityLabel').textContent=({starting:'Preparazione',selecting:'Scelta della cartella',downloading:'Download in corso',merging:'Unione delle tracce',converting:'Ottimizzazione MP4',done:'Salvataggio completato',error:'Download non riuscito',cancelled:'Annullato'})[value.status]||'Download';
+  $('activityLabel').textContent=({starting:'Preparazione',selecting:'Scelta della cartella',downloading:'Download in corso',merging:'Unione delle tracce',converting:'Ottimizzazione MP4',cancelling:'Annullamento',done:'Salvataggio completato',error:'Download non riuscito',cancelled:'Annullato'})[value.status]||'Download';
   $('activityTitle').textContent=value.title||'Video';
   $('activityText').textContent=value.message||'';
+  $('activityCancel').hidden=!canCancel(value);
   const p=Number(value.percent);const has=Number.isFinite(p)&&p>=0&&p<=100&&value.status==='downloading';
   $('activityTrack').hidden=!has;$('activityPercent').textContent=has?`${p}%`:'';$('activityFill').style.width=has?`${p}%`:'0';
 }
@@ -176,7 +199,7 @@ async function refresh(){
   if(!tab)return;
   try{
     const r=await request('get');if(!r?.ok)throw Error(r?.error||'Errore nel caricamento');
-    items=r.items||[];probe=r.probe||null;job=r.job||null;render();
+    items=r.items||[];probe=r.probe||null;job=r.job||null;pageState=r.state||null;render();
   }catch(e){showNotice(e.message||String(e));}
 }
 async function verifyOne(item){
@@ -304,17 +327,29 @@ async function openPreview(group){
     $('previewVideo').onerror=()=>{if(activePreview===group){cleanPreview();$('previewVideo').onerror=null;void generatePreview(group);}};
   }else{await generatePreview(group);}
 }
+// Ask the page to report its media again; false if this tab has no content script.
+async function rescanPage(){
+  try{await chrome.tabs.sendMessage(tab.id,{type:'rescan'});}catch{return false;}
+  await new Promise(resolve=>setTimeout(resolve,700));
+  await refresh();
+  return true;
+}
 async function probePage(){
   if(!tab?.url?.startsWith('http'))return showNotice('Questa pagina non può essere analizzata.');
   $('analyzePage').disabled=true;$('emptyAnalyze').disabled=true;
   showNotice('Cerco un video nella pagina…');
   try{
+    if(!items.length){
+      if(!await rescanPage())throw Error('Brook non è attivo in questa scheda. Ricarica la pagina (F5) e avvia il video.');
+      if(items.length){showNotice('Video trovato nella pagina.',true);return;}
+    }
     const r=await request('probe',{url:tab.url});
     if(!r?.ok)throw Error(r?.error||'Nessun video individuato');
     showNotice('Pagina analizzata.',true);await refresh();
   }catch(e){showNotice(String(e.message||e));}
   finally{$('analyzePage').disabled=false;$('emptyAnalyze').disabled=false;}
 }
+$('activityCancel').addEventListener('click',()=>void cancelDownload());
 $('refresh').addEventListener('click',()=>void refresh());
 $('emptyAnalyze').addEventListener('click',()=>void probePage());
 $('analyzePage').addEventListener('click',()=>void probePage());
@@ -334,6 +369,7 @@ document.addEventListener('keydown',event=>{if(event.key==='Escape'){closePrevie
   tab=current;
   $('pageTitle').textContent=pageName();$('domain').textContent=host(tab.url)||'Pagina attuale';
   try{const saved=await chrome.storage.local.get(['askWhere']);askWhereDefault=saved.askWhere!==false;}catch{}
+  try{await chrome.tabs.sendMessage(tab.id,{type:'hello'});}catch{contentReady=false;}
   await refresh();
   try{
     const r=await request('ping');

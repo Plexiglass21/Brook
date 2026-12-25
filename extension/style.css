@@ -24,3 +24,5 @@ footer{display:flex;justify-content:space-between;align-items:center;padding:17p
 .download-button.job-cancelled{background:#8ca594}
 @keyframes brook-progress{0%{transform:translateX(-105%)}100%{transform:translateX(305%)}}
 @media(prefers-reduced-motion:reduce){.download-button.indeterminate .download-progress-fill{width:100%;animation:none}}
+.cancel-button{display:block;margin:8px 0 0 auto;padding:5px 8px;border-radius:6px;background:transparent;color:#8a6257;font-size:10.5px}
+.cancel-button:hover{background:#f3ebe7}
